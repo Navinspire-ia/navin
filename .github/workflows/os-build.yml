@@ -1,4 +1,6 @@
 name: OS installers
+# Temporary test branch: builds signed installers as run artifacts only.
+# It publishes no release and nothing to S3.
 
 on:
   workflow_dispatch:
@@ -20,18 +22,13 @@ on:
         description: Azure Trusted Signing on Windows (403 if the Entra app cannot sign)
         type: boolean
         default: true
-      publish_s3:
-        description: Publish the built platforms to the S3 download bucket (scripts/publish-os-to-s3.sh, like make aws-upload)
-        type: boolean
-        default: false
 
 concurrency:
   group: os-build-${{ github.ref }}-${{ inputs.targets }}
   cancel-in-progress: false
 
 permissions:
-  contents: write
-  actions: write
+  contents: read
 
 env:
   PYTHONUTF8: "1"
@@ -146,17 +143,6 @@ jobs:
           name: browser-extension-zips
           path: ${{ steps.claw.outputs.dir }}/navin/browser_extension/*.zip
           retention-days: 1
-      - name: Ensure release exists
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ inputs.release_tag }}
-        run: |
-          set -euo pipefail
-          if ! gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
-            gh release create "${TAG}" --repo "${GITHUB_REPOSITORY}" --title "${TAG}" \
-              --notes "Signed OS installers. Closed-source inputs are not in this repository." \
-              --target "${GITHUB_SHA}" --latest=false
-          fi
       - name: Write job summary
         if: always()
         env:
@@ -168,208 +154,6 @@ jobs:
             echo "| Job | Result | Work covered |"
             echo "| --- | --- | --- |"
             echo "| WebUI bundle | ${icon} ${JOB_STATUS} | Built once and shared with OS jobs |"
-          } | tee -a "${GITHUB_STEP_SUMMARY}"
-
-  linux:
-    name: Linux x64 installers
-    needs: [webui]
-    if: ${{ inputs.targets == 'all' || inputs.targets == 'linux' }}
-    runs-on: ubuntu-22.04
-    timeout-minutes: 180
-    steps:
-      - name: Checkout workflows
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Fetch closed-source tree
-        id: claw
-        uses: ./.github/actions/fetch-claw
-        with:
-          ref: ${{ inputs.claw_ref }}
-          token: ${{ secrets.CLAW_GIT_TOKEN }}
-          url: ${{ secrets.CLAW_GIT_URL }}
-          version: ${{ inputs.release_tag }}
-      - name: Set up Python
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
-        with:
-          python-version: "3.12"
-      - name: Set up uv
-        uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
-        with:
-          version: "0.12.18"
-          enable-cache: true
-      - name: Set up Node.js
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
-        with:
-          node-version: "22"
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de
-        with:
-          toolchain: stable
-      - name: Match Cargo jobs to runner CPUs
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [ -n "${NUMBER_OF_PROCESSORS:-}" ]; then
-            jobs="${NUMBER_OF_PROCESSORS}"
-          elif jobs="$(nproc 2>/dev/null)" && [ -n "${jobs}" ]; then
-            :
-          elif jobs="$(sysctl -n hw.ncpu 2>/dev/null)" && [ -n "${jobs}" ]; then
-            :
-          else
-            echo "could not read the runner CPU count"
-            exit 1
-          fi
-          jobs="$(printf '%s' "${jobs}" | tr -d '[:space:]')"
-          if [[ ! "${jobs}" =~ ^[1-9][0-9]*$ ]]; then
-            echo "runner CPU count is not a positive integer: ${jobs}"
-            exit 1
-          fi
-          echo "CARGO_BUILD_JOBS=${jobs}" >> "${GITHUB_ENV}"
-          echo "Cargo build jobs: ${jobs}"
-      - name: Cache Cargo registry
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-          key: cargo-registry-linux-${{ steps.claw.outputs.sha }}
-          restore-keys: |
-            cargo-registry-linux-
-      - name: Install Linux desktop build packages
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev \
-            librsvg2-dev patchelf libssl-dev file \
-            desktop-file-utils gstreamer1.0-libav gstreamer1.0-plugins-base \
-            gstreamer1.0-plugins-good libglib2.0-dev-bin xdg-utils \
-            squashfs-tools libgdk-pixbuf2.0-bin libgtk-3-0 libgstreamer1.0-0
-      - name: Download WebUI dist if present
-        continue-on-error: true
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: webui-dist
-          path: ${{ steps.claw.outputs.dir }}/navin/web/dist
-      - name: Download browser extension zips
-        continue-on-error: true
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: browser-extension-zips
-          path: ${{ steps.claw.outputs.dir }}/navin/browser_extension
-      - name: Point packaging installs at uv
-        shell: bash
-        working-directory: ${{ steps.claw.outputs.dir }}
-        run: python "${GITHUB_WORKSPACE}/.github/scripts/use-uv-pip.py" .
-      - name: Re-pin rolling Linux ffmpeg
-        working-directory: ${{ steps.claw.outputs.dir }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          # johnvansickle publishes a rolling static build. The prod-v2 pin
-          # no longer matches, so re-pin linux-x64 in this checkout only.
-          uv pip install --system certifi
-          python packaging/ffmpeg_vendor.py --target linux-x64 --force --update-manifest
-      - name: Build Linux sidecar
-        working-directory: ${{ steps.claw.outputs.dir }}
-        env:
-          NODE_OPTIONS: --max-old-space-size=8192
-        run: |
-          if [ -f navin/web/dist/index.html ]; then
-            export NAVIN_SKIP_WEB_BUILD=1
-          fi
-          sh packaging/linux/build-offline.sh
-      - name: Smoke-test Linux sidecar
-        working-directory: ${{ steps.claw.outputs.dir }}
-        run: sh packaging/smoke-test.sh os/linux/bin/x64/navin-dist/navin
-      - name: Free disk before pacman restage
-        working-directory: ${{ steps.claw.outputs.dir }}
-        run: |
-          set -euo pipefail
-          python3 -c 'from pathlib import Path; p=Path("packaging/linux/build-appimage.sh"); t=p.read_text().replace("--deb \"$deb_src\"", "--deb \"$deb_dir/$deb_name\"", 1); m="# .pkg.tar.zst from the Tauri .deb"; e="# CI: use os/linux deb copy; drop cargo target before pacman\nrm -rf desktop/src-tauri/target\nrm -rf build/linux\n"; assert "$deb_dir/$deb_name" in t and m in t, "patch failed"; p.write_text(t.replace(m, e+m, 1)); print("patched")'
-      - name: Build AppImage deb rpm
-        working-directory: ${{ steps.claw.outputs.dir }}
-        env:
-          # Tauri updater: signs the AppImage (.AppImage.sig) for latest.json.
-          # Unset (fork, no secret): no updater artifacts, the build still passes.
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        run: sh packaging/linux/build-appimage.sh
-      - name: Stage Linux artifacts
-        working-directory: ${{ steps.claw.outputs.dir }}
-        run: |
-          set -euo pipefail
-          # Bundlers leave several GB of cargo target. Copying the 1.3G
-          # AppImage/deb/rpm tree on top of that filled the runner.
-          rm -rf desktop/src-tauri/target
-          rm -rf "${HOME}/.cache/tauri" || true
-          if [ -d os/linux/pacman ]; then
-            echo "pacman=yes" >> "${GITHUB_OUTPUT}"
-          else
-            echo "pacman=no" >> "${GITHUB_OUTPUT}"
-          fi
-          find os/linux -type f \( \
-            -name '*.AppImage' -o -name '*.deb' -o -name '*.rpm' -o \
-            -name '*.pkg.tar.zst' -o -name 'SHA256SUMS*' -o \
-            -name 'navin-cli-*.tar.gz' -o -name 'navin-cli-*.tar.gz.sha256' \
-          \) -printf '%p %s\n' > "${RUNNER_TEMP}/linux-files.txt"
-        id: stage
-      - name: Upload Linux installers to Release
-        working-directory: ${{ steps.claw.outputs.dir }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ inputs.release_tag }}
-        run: |
-          set -euo pipefail
-          # build-offline.sh packs the CLI engine (curl install and
-          # `navin update`) next to the sidecar: publish it with the installers.
-          shopt -s nullglob
-          cli=(os/linux/bin/x64/navin-cli-*-linux-x64.tar.gz)
-          if [ "${#cli[@]}" -ne 1 ] || [ ! -f "${cli[0]}.sha256" ]; then
-            echo "expected one Linux CLI archive and its .sha256 under os/linux/bin/x64, found ${#cli[@]}"
-            exit 1
-          fi
-          mapfile -t files < <(find os/linux -type f \( \
-            -name '*.AppImage' -o -name '*.deb' -o -name '*.rpm' -o \
-            -name '*.pkg.tar.zst' -o -name 'SHA256SUMS*' -o \
-            -name 'navin-cli-*.tar.gz' -o -name 'navin-cli-*.tar.gz.sha256' \
-          \) | sort)
-          if [ "${#files[@]}" -eq 0 ]; then
-            echo "no Linux installers to upload"
-            exit 1
-          fi
-          bash "${GITHUB_WORKSPACE}/.github/scripts/release-upload.sh" "${TAG}" "${files[@]}"
-      - name: Upload Linux installers
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: linux-x64
-          path: |
-            ${{ steps.claw.outputs.dir }}/os/linux/appimage
-            ${{ steps.claw.outputs.dir }}/os/linux/deb
-            ${{ steps.claw.outputs.dir }}/os/linux/rpm
-            ${{ steps.claw.outputs.dir }}/os/linux/pacman
-            ${{ steps.claw.outputs.dir }}/os/linux/bin/x64/navin-cli-*
-          retention-days: 5
-      - name: Write job summary
-        if: always()
-        env:
-          JOB_STATUS: ${{ job.status }}
-          PACMAN: ${{ steps.stage.outputs.pacman }}
-        run: |
-          icon="$SUCCESS_ICON"
-          [ "${JOB_STATUS}" = success ] || icon="$FAIL_ICON"
-          pacman="${PACMAN:-no}"
-          {
-            echo "| Job | Result | Work covered |"
-            echo "| --- | --- | --- |"
-            echo "| Linux x64 installers | ${icon} ${JOB_STATUS} | sidecar smoke, CLI archive, AppImage, deb, rpm, pacman if produced |"
-            echo
-            echo "pacman produced: \`${pacman}\`"
-            echo
-            echo "<details><summary>Staged files (names and sizes only)</summary>"
-            echo
-            echo '```'
-            cat "${RUNNER_TEMP}/linux-files.txt" 2>/dev/null || true
-            echo '```'
-            echo
-            echo "</details>"
           } | tee -a "${GITHUB_STEP_SUMMARY}"
 
   macos:
@@ -724,32 +508,6 @@ jobs:
           rm -f "${key}"
           (cd "os/macos/${ARCH}" && shasum -a 256 "$(basename "${dmg}")" > "SHA256SUMS-desktop-${ARCH}.txt")
           echo "notarized $(basename "${dmg}")"
-      - name: Upload notarized DMG to Release
-        id: release
-        working-directory: ${{ steps.claw.outputs.dir }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ inputs.release_tag }}
-          ARCH: ${{ matrix.arch }}
-        run: |
-          set -euo pipefail
-          shopt -s nullglob
-          dmgs=(os/macos/"${ARCH}"/*.dmg)
-          sums=(os/macos/"${ARCH}"/SHA256SUMS*)
-          if [ "${#dmgs[@]}" -ne 1 ] || [ "${#sums[@]}" -lt 1 ]; then
-            echo "expected one notarized DMG and a checksum, dmgs=${#dmgs[@]} sums=${#sums[@]}"
-            exit 1
-          fi
-          # CLI engine packed by build-offline.sh (curl install and `navin update`).
-          cli=(os/macos/"${ARCH}"/navin-cli-*-macos-"${ARCH}".tar.gz)
-          if [ "${#cli[@]}" -ne 1 ] || [ ! -f "${cli[0]}.sha256" ]; then
-            echo "expected one macOS CLI archive and its .sha256 under os/macos/${ARCH}, found ${#cli[@]}"
-            exit 1
-          fi
-          bash "${GITHUB_WORKSPACE}/.github/scripts/release-upload.sh" "${TAG}" \
-            "${dmgs[0]}" "${sums[@]}" "${cli[0]}" "${cli[0]}.sha256"
-          echo "released=1" >> "${GITHUB_OUTPUT}"
-          echo "uploaded $(basename "${dmgs[0]}") and $(basename "${cli[0]}") to ${TAG}"
       - name: Upload macOS DMG artifact
         continue-on-error: true
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -761,6 +519,12 @@ jobs:
             ${{ steps.claw.outputs.dir }}/os/macos/${{ matrix.arch }}/SHA256SUMS*
             ${{ steps.claw.outputs.dir }}/os/macos/${{ matrix.arch }}/navin-cli-*
           retention-days: 5
+      - name: First-use downloads on a clean profile
+        working-directory: ${{ steps.claw.outputs.dir }}
+        run: |
+          set -euo pipefail
+          export HOME="$(mktemp -d)"
+          "./os/macos/${{ matrix.arch }}/navin-dist/navin" python "${GITHUB_WORKSPACE}/.github/scripts/first-use-check.py"
       - name: Write job summary
         if: always()
         env:
@@ -856,13 +620,6 @@ jobs:
         with:
           name: browser-extension-zips
           path: ${{ steps.claw.outputs.dir }}/navin/browser_extension
-      - name: Re-pin rolling Windows ffmpeg
-        working-directory: ${{ steps.claw.outputs.dir }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          uv pip install --system certifi
-          python packaging/ffmpeg_vendor.py --target windows-x64 --force --update-manifest
       - name: Point packaging installs at uv
         shell: bash
         working-directory: ${{ steps.claw.outputs.dir }}
@@ -879,36 +636,19 @@ jobs:
       - name: Smoke-test Windows sidecar
         working-directory: ${{ steps.claw.outputs.dir }}
         run: powershell -NoProfile -ExecutionPolicy Bypass -File packaging\windows\smoke-test.ps1 -Executable "$env:LOCALAPPDATA\NavinBuild\windows\navin-dist\navin.exe"
-      - name: Upload Windows installers to Release
-        shell: bash
-        working-directory: ${{ steps.claw.outputs.dir }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ inputs.release_tag }}
-        run: |
-          set -euo pipefail
-          # build-desktop.ps1 packs the signed engine as the CLI archive.
-          shopt -s nullglob
-          cli=(os/windows/x64/navin-cli-*-windows-x64.zip)
-          if [ "${#cli[@]}" -ne 1 ] || [ ! -f "${cli[0]}.sha256" ]; then
-            echo "expected one Windows CLI archive and its .sha256 under os/windows/x64, found ${#cli[@]}"
-            exit 1
-          fi
-          mapfile -t files < <(find os/windows/x64 -type f \( \
-            -name '*.msi' -o -name '*.exe' -o -name 'SHA256SUMS*' -o \
-            -name 'navin-cli-*.zip' -o -name 'navin-cli-*.zip.sha256' \
-          \) | sort)
-          if [ "${#files[@]}" -eq 0 ]; then
-            echo "no Windows installers to upload"
-            exit 1
-          fi
-          bash "${GITHUB_WORKSPACE}/.github/scripts/release-upload.sh" "${TAG}" "${files[@]}"
       - name: Upload Windows installers
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: windows-x64
           path: ${{ steps.claw.outputs.dir }}/os/windows/x64/
           retention-days: 5
+      - name: First-use downloads on a clean profile
+        shell: pwsh
+        run: |
+          $env:USERPROFILE = Join-Path $env:RUNNER_TEMP "first-use"
+          New-Item -ItemType Directory -Force $env:USERPROFILE | Out-Null
+          & "$env:LOCALAPPDATA\NavinBuild\windows\navin-dist\navin.exe" python "$env:GITHUB_WORKSPACE\.github\scripts\first-use-check.py"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
       - name: Write job summary
         if: always()
         env:
@@ -923,112 +663,3 @@ jobs:
             echo "| Windows x64 MSI and NSIS | ${icon} ${JOB_STATUS} | sidecar smoke, Azure Trusted Signing, CLI archive, release upload |"
           } | tee -a "${GITHUB_STEP_SUMMARY}"
 
-  s3:
-    name: Publish to S3
-    # Same script as a local `make aws-upload`, run once after the platform
-    # jobs so SHA256SUMS.txt, releases.json and the signed update manifest are
-    # merged by a single writer. Platforms that failed are left out, like a
-    # local partial publish; re-running the failed jobs publishes them too.
-    needs: [test, linux, macos, windows]
-    if: ${{ !cancelled() && inputs.publish_s3 && needs.test.result != 'failure' }}
-    runs-on: ubuntu-22.04
-    timeout-minutes: 60
-    concurrency:
-      group: os-build-s3-publish
-      cancel-in-progress: false
-    steps:
-      - name: Checkout workflows
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Fetch closed-source tree
-        id: claw
-        uses: ./.github/actions/fetch-claw
-        with:
-          ref: ${{ inputs.claw_ref }}
-          token: ${{ secrets.CLAW_GIT_TOKEN }}
-          url: ${{ secrets.CLAW_GIT_URL }}
-          version: ${{ inputs.release_tag }}
-      - name: Set up Python
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
-        with:
-          python-version: "3.12"
-      - name: Install manifest signing dependency
-        run: python -m pip install cryptography
-      - name: Download platform artifacts
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          path: ${{ runner.temp }}/os-artifacts
-      - name: Stage the os/ tree
-        id: stage
-        working-directory: ${{ steps.claw.outputs.dir }}
-        env:
-          LINUX_RESULT: ${{ needs.linux.result }}
-          MACOS_RESULT: ${{ needs.macos.result }}
-          WINDOWS_RESULT: ${{ needs.windows.result }}
-        run: |
-          set -euo pipefail
-          # Rebuild the os/ layout of a local build: publish-os-to-s3.sh maps
-          # os/<platform>/... to the S3 keys. A platform job that succeeded
-          # must have left its artifact; one that failed or was not built is
-          # skipped (a matrix leg that failed uploaded nothing).
-          art="${RUNNER_TEMP}/os-artifacts"
-          staged=()
-          stage() {
-            local result="$1" name="$2" dest="$3"
-            if [ ! -d "${art}/${name}" ]; then
-              if [ "${result}" = success ]; then
-                echo "::error::${name}: the job succeeded but its artifact is missing, nothing was published"
-                exit 1
-              fi
-              echo "skip ${name} (job ${result:-not run})"
-              return 0
-            fi
-            mkdir -p "${dest}"
-            cp -al "${art}/${name}/." "${dest}/"
-            staged+=("${name}")
-          }
-          stage "${LINUX_RESULT}" linux-x64 os/linux
-          stage "${MACOS_RESULT}" macos-arm64 os/macos/arm64
-          stage "${MACOS_RESULT}" macos-x64 os/macos/x64
-          stage "${WINDOWS_RESULT}" windows-x64 os/windows/x64
-          if [ "${#staged[@]}" -eq 0 ]; then
-            echo "::error::no platform artifact in this run, nothing to publish"
-            exit 1
-          fi
-          echo "staged=${staged[*]}" >> "${GITHUB_OUTPUT}"
-          echo "staged for S3: ${staged[*]}"
-      - name: Publish with scripts/publish-os-to-s3.sh
-        working-directory: ${{ steps.claw.outputs.dir }}
-        env:
-          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          AWS_DEFAULT_REGION: ${{ secrets.AWS_DEFAULT_REGION }}
-          BUCKET_NAME: ${{ secrets.BUCKET_NAME }}
-          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
-          UPDATE_BASE_URL: ${{ secrets.UPDATE_BASE_URL }}
-        run: |
-          set -euo pipefail
-          missing=()
-          for name in AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY; do
-            [ -n "${!name:-}" ] || missing+=("${name}")
-          done
-          if [ "${#missing[@]}" -gt 0 ]; then
-            echo "::error::add the repository secrets ${missing[*]} (same values as the local .env)"
-            exit 1
-          fi
-          # The script reads .env like a local run. Here the values come from
-          # the repository secrets above, so the file only has to exist.
-          : > .env
-          bash scripts/publish-os-to-s3.sh
-      - name: Write job summary
-        if: always()
-        env:
-          JOB_STATUS: ${{ job.status }}
-          STAGED: ${{ steps.stage.outputs.staged }}
-        run: |
-          icon="$SUCCESS_ICON"
-          [ "${JOB_STATUS}" = success ] || icon="$FAIL_ICON"
-          {
-            echo "| Job | Result | Work covered |"
-            echo "| --- | --- | --- |"
-            echo "| Publish to S3 | ${icon} ${JOB_STATUS} | publish-os-to-s3.sh: ${STAGED:-nothing staged} |"
-          } | tee -a "${GITHUB_STEP_SUMMARY}"
