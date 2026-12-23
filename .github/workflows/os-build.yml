@@ -24,6 +24,14 @@ on:
         description: Publish the built platforms to the S3 download bucket (scripts/publish-os-to-s3.sh, like make aws-upload)
         type: boolean
         default: false
+      publish_github:
+        description: Publish releases.json and the signed update feeds to GitHub Releases (no AWS)
+        type: boolean
+        default: false
+      release_notes:
+        description: Public notes shown by the updater
+        required: false
+        default: ""
 
 concurrency:
   group: os-build-${{ github.ref }}-${{ inputs.targets }}
@@ -1035,3 +1043,89 @@ jobs:
             echo "| --- | --- | --- |"
             echo "| Publish to S3 | ${icon} ${JOB_STATUS} | publish-os-to-s3.sh: ${STAGED:-nothing staged} |"
           } | tee -a "${GITHUB_STEP_SUMMARY}"
+
+  github_feeds:
+    name: Publish update feeds to GitHub
+    # Feeds are offered to installed apps: publish only a complete, tested build.
+    needs: [test, linux, macos, windows]
+    if: ${{ inputs.publish_github && inputs.targets == 'all' }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    concurrency:
+      group: os-build-github-publish
+      cancel-in-progress: false
+    steps:
+      - name: Checkout workflows
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Fetch closed-source tree
+        id: claw
+        uses: ./.github/actions/fetch-claw
+        with:
+          ref: ${{ inputs.claw_ref }}
+          token: ${{ secrets.CLAW_GIT_TOKEN }}
+          url: ${{ secrets.CLAW_GIT_URL }}
+          version: ${{ inputs.release_tag }}
+      - name: Set up Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+      - name: Install manifest signing dependency
+        run: python -m pip install cryptography
+      - name: Download platform artifacts
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          path: ${{ runner.temp }}/os-artifacts
+      - name: Stage the os/ tree
+        id: stage
+        working-directory: ${{ steps.claw.outputs.dir }}
+        env:
+          LINUX_RESULT: ${{ needs.linux.result }}
+          MACOS_RESULT: ${{ needs.macos.result }}
+          WINDOWS_RESULT: ${{ needs.windows.result }}
+        run: |
+          set -euo pipefail
+          # Rebuild the os/ layout of a local build: publish-os-to-github.sh maps
+          # os/<platform>/... to the S3 keys. A platform job that succeeded
+          # must have left its artifact; one that failed or was not built is
+          # skipped (a matrix leg that failed uploaded nothing).
+          art="${RUNNER_TEMP}/os-artifacts"
+          staged=()
+          stage() {
+            local result="$1" name="$2" dest="$3"
+            if [ ! -d "${art}/${name}" ]; then
+              if [ "${result}" = success ]; then
+                echo "::error::${name}: the job succeeded but its artifact is missing, nothing was published"
+                exit 1
+              fi
+              echo "skip ${name} (job ${result:-not run})"
+              return 0
+            fi
+            mkdir -p "${dest}"
+            cp -al "${art}/${name}/." "${dest}/"
+            staged+=("${name}")
+          }
+          stage "${LINUX_RESULT}" linux-x64 os/linux
+          stage "${MACOS_RESULT}" macos-arm64 os/macos/arm64
+          stage "${MACOS_RESULT}" macos-x64 os/macos/x64
+          stage "${WINDOWS_RESULT}" windows-x64 os/windows/x64
+          if [ "${#staged[@]}" -eq 0 ]; then
+            echo "::error::no platform artifact in this run, nothing to publish"
+            exit 1
+          fi
+          echo "staged=${staged[*]}" >> "${GITHUB_OUTPUT}"
+          echo "staged for GitHub: ${staged[*]}"
+      - name: Publish with scripts/publish-os-to-github.sh
+        working-directory: ${{ steps.claw.outputs.dir }}
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+          UPDATE_NOTES: ${{ inputs.release_notes }}
+          GITHUB_RELEASE_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [ -z "${UPDATE_SIGNING_KEY:-}" ]; then
+            echo "::error::UPDATE_SIGNING_KEY is empty, the update feed would not be signed"
+            exit 1
+          fi
+          : > .env
+          bash scripts/publish-os-to-github.sh
