@@ -645,6 +645,7 @@ jobs:
       - name: First-use downloads on a clean profile
         shell: pwsh
         run: |
+          $env:NAVIN_TEST_RUNNER_PROFILE = $env:USERPROFILE
           $env:USERPROFILE = Join-Path $env:RUNNER_TEMP "first-use"
           New-Item -ItemType Directory -Force $env:USERPROFILE | Out-Null
           & "$env:LOCALAPPDATA\NavinBuild\windows\navin-dist\navin.exe" python "$env:GITHUB_WORKSPACE\.github\scripts\first-use-check.py"
@@ -662,4 +663,3 @@ jobs:
             echo "| --- | --- | --- |"
             echo "| Windows x64 MSI and NSIS | ${icon} ${JOB_STATUS} | sidecar smoke, Azure Trusted Signing, CLI archive, release upload |"
           } | tee -a "${GITHUB_STEP_SUMMARY}"
-

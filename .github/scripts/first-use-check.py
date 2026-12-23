@@ -25,6 +25,11 @@ print(_install_ffmpeg_user_local_sync())
 ffmpeg = Path(ffmpeg_user_bin())
 version(ffmpeg, "-version")
 version(ffmpeg.with_name(ffmpeg.name.replace("ffmpeg", "ffprobe")), "-version")
+# Keep the freshly downloaded driver, but launch Chrome with the real Windows profile.
+if os.name == "nt":
+    if not node.is_relative_to(Path.home()):
+        raise RuntimeError("Node was not installed in the clean test profile")
+    os.environ["USERPROFILE"] = os.environ.pop("NAVIN_TEST_RUNNER_PROFILE")
 os.environ["PLAYWRIGHT_NODEJS_PATH"] = str(node)
 print("browser with downloaded Node:", asyncio.run(check_runtime())["browser"])
 print("FIRST_USE_OK")
