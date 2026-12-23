@@ -1005,6 +1005,9 @@ jobs:
           BUCKET_NAME: ${{ secrets.BUCKET_NAME }}
           UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
           UPDATE_BASE_URL: ${{ secrets.UPDATE_BASE_URL }}
+          # Apps >= 2.5.4 read their updates from this repository's releases.
+          GITHUB_RELEASE_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           missing=()
