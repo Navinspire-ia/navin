@@ -1,0 +1,85 @@
+name: Promote release to stable
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version already published to beta, for example 2.5.7
+        required: true
+      claw_ref:
+        description: Forgejo navin-claw ref providing the release catalog script
+        required: true
+        default: prod-v2
+      dry_run:
+        description: Check everything and sign, but publish nothing
+        type: boolean
+        default: false
+  # Registers the workflow: GitHub lists a manual workflow that is not on the
+  # default branch only after it has run once. The job is skipped on push.
+  push:
+    branches: [build/v2.3.2]
+    paths: [.github/workflows/promote-stable.yml]
+
+concurrency:
+  group: os-build-github-publish
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  promote:
+    name: Promote to stable
+    if: ${{ github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: claw
+        uses: ./.github/actions/fetch-claw
+        with:
+          ref: ${{ inputs.claw_ref }}
+          token: ${{ secrets.CLAW_GIT_TOKEN }}
+          url: ${{ secrets.CLAW_GIT_URL }}
+          version: v${{ inputs.version }}
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+      - run: python -m pip install cryptography packaging
+      - name: Check the beta feed and sign it for stable
+        env:
+          VERSION: ${{ inputs.version }}
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          in="${RUNNER_TEMP}/in"
+          mkdir -p "${in}"
+          for f in "manifest-${VERSION}.json" "manifest-${VERSION}.sig" "tauri-latest-${VERSION}.json"; do
+            gh release download beta --repo "${GITHUB_REPOSITORY}" --pattern "$f" --output "${in}/$f"
+          done
+          gh release download stable --repo "${GITHUB_REPOSITORY}" --pattern manifest.json --output "${in}/current.json"
+          gh api "repos/${GITHUB_REPOSITORY}/releases/tags/v${VERSION}" --jq .assets > "${in}/assets.json"
+          python .github/scripts/promote_manifest.py \
+            --version "${VERSION}" --repo "${GITHUB_REPOSITORY}" \
+            --manifest "${in}/manifest-${VERSION}.json" \
+            --signature "${in}/manifest-${VERSION}.sig" \
+            --tauri "${in}/tauri-latest-${VERSION}.json" \
+            --assets "${in}/assets.json" \
+            --current "${in}/current.json" \
+            --output-dir "${RUNNER_TEMP}/out"
+      - name: Publish to stable
+        if: ${{ !inputs.dry_run }}
+        env:
+          VERSION: ${{ inputs.version }}
+          CLAW_DIR: ${{ steps.claw.outputs.dir }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release edit "v${VERSION}" --repo "${GITHUB_REPOSITORY}" --prerelease=false --latest
+          out="${RUNNER_TEMP}/out"
+          gh release upload stable "${out}/manifest.json" "${out}/manifest.sig" \
+            "${out}/tauri-latest.json" --repo "${GITHUB_REPOSITORY}" --clobber
+          python "${CLAW_DIR}/packaging/update/release_catalog.py" \
+            --repo "${GITHUB_REPOSITORY}" --output "${out}/releases.json"
+          gh release upload stable "${out}/releases.json" --repo "${GITHUB_REPOSITORY}" --clobber

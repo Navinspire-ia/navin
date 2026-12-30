@@ -28,6 +28,11 @@ on:
         description: Publish releases.json and the signed update feeds to GitHub Releases (no AWS)
         type: boolean
         default: false
+      channel:
+        description: Update channel to publish to. Use the "Promote release to stable" workflow to move a beta to stable
+        type: choice
+        default: beta
+        options: [beta, stable]
       release_notes:
         description: Public notes shown by the updater
         required: false
@@ -163,7 +168,7 @@ jobs:
           if ! gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
             gh release create "${TAG}" --repo "${GITHUB_REPOSITORY}" --title "${TAG}" \
               --notes "Signed OS installers. Closed-source inputs are not in this repository." \
-              --target "${GITHUB_SHA}" --latest=false
+              --target "${GITHUB_SHA}" --latest=false --prerelease
           fi
       - name: Write job summary
         if: always()
@@ -1119,6 +1124,7 @@ jobs:
         env:
           UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
           UPDATE_NOTES: ${{ inputs.release_notes }}
+          CHANNEL: ${{ inputs.channel }}
           GITHUB_RELEASE_REPO: ${{ github.repository }}
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -1128,4 +1134,33 @@ jobs:
             exit 1
           fi
           : > .env
+          # releases.json skips pre-releases, so a direct stable publish must
+          # lift the mark before the catalog is rebuilt.
+          if [ "${CHANNEL}" = stable ]; then
+            gh release edit "${{ inputs.release_tag }}" --repo "${GITHUB_REPOSITORY}" --prerelease=false
+          fi
           bash scripts/publish-os-to-github.sh
+      - name: Keep this version's feed for a later promotion
+        if: ${{ inputs.channel == 'beta' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          version="${TAG#v}"
+          keep="${RUNNER_TEMP}/keep"
+          mkdir -p "${keep}"
+          for f in manifest.json manifest.sig tauri-latest.json; do
+            gh release download beta --repo "${GITHUB_REPOSITORY}" --pattern "$f" --output "${keep}/$f"
+          done
+          for f in manifest.json tauri-latest.json; do
+            got="$(jq -r .version "${keep}/$f")"
+            if [ "${got}" != "${version}" ]; then
+              echo "::error::beta/$f announces ${got}, expected ${version}"
+              exit 1
+            fi
+          done
+          mv "${keep}/manifest.json" "${keep}/manifest-${version}.json"
+          mv "${keep}/manifest.sig" "${keep}/manifest-${version}.sig"
+          mv "${keep}/tauri-latest.json" "${keep}/tauri-latest-${version}.json"
+          gh release upload beta "${keep}"/* --repo "${GITHUB_REPOSITORY}" --clobber
