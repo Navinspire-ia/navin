@@ -271,15 +271,6 @@ jobs:
         shell: bash
         working-directory: ${{ steps.claw.outputs.dir }}
         run: python "${GITHUB_WORKSPACE}/.github/scripts/use-uv-pip.py" .
-      - name: Re-pin rolling Linux ffmpeg
-        working-directory: ${{ steps.claw.outputs.dir }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          # johnvansickle publishes a rolling static build. The prod-v2 pin
-          # no longer matches, so re-pin linux-x64 in this checkout only.
-          uv pip install --system certifi
-          python packaging/ffmpeg_vendor.py --target linux-x64 --force --update-manifest
       - name: Build Linux sidecar
         working-directory: ${{ steps.claw.outputs.dir }}
         env:
@@ -869,13 +860,6 @@ jobs:
         with:
           name: browser-extension-zips
           path: ${{ steps.claw.outputs.dir }}/navin/browser_extension
-      - name: Re-pin rolling Windows ffmpeg
-        working-directory: ${{ steps.claw.outputs.dir }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          uv pip install --system certifi
-          python packaging/ffmpeg_vendor.py --target windows-x64 --force --update-manifest
       - name: Point packaging installs at uv
         shell: bash
         working-directory: ${{ steps.claw.outputs.dir }}
